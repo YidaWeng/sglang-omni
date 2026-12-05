@@ -36,7 +36,7 @@ sgl-omni serve \
 
 ### Async Decode
 
-The CUDA generation stage enables Async Decode by default. It launches the next decode step before collecting the previous step's CPU outputs, with audio feedback kept on the GPU. Disable it with `--tts_generation.factory.enable_async_decode false`; optionally set `--tts_generation.factory.async_decode_min_batch_size 2` to use it only for batches of at least two requests. The minimum batch size defaults to 1. Prefill drains pending decode results first, and both streaming and non-streaming requests are supported.
+The generation stage enables Async Decode on CUDA by default. It launches the next decode step before collecting the previous step's CPU outputs, keeping the audio feedback embedding on the GPU and addressing it by request pool slot. Disable it with `--tts_generation.factory.enable_async_decode false`; optionally set `--tts_generation.factory.async_decode_min_batch_size 2` to use it only for batches of at least two requests. The minimum batch size defaults to 1. Prefill drains pending decode results first, and both streaming and non-streaming requests are supported. Other devices decode synchronously unless `--tts_generation.factory.enable_async_decode true` is set. Add `--tts_generation.factory.async_prefill true` to overlap prefill steps too; it is off by default because it measured within noise of decode lookahead alone.
 
 ### Preset Voice
 

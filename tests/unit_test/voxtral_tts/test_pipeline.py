@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import collections
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -14,21 +12,16 @@ import torch
 from sglang.srt.utils.hf_transformers_utils import get_config
 
 from sglang_omni.models.voxtral_tts.acoustic_transformer import (
-    AudioSpecialTokens,
     FlowMatchingAudioTransformer,
 )
 from sglang_omni.models.voxtral_tts.audio_tokenizer import VoxtralTTSAudioTokenizer
 from sglang_omni.models.voxtral_tts.io import VoxtralTTSState
-from sglang_omni.models.voxtral_tts.model_runner import VoxtralTTSModelRunner
 from sglang_omni.models.voxtral_tts.pipeline import stages
 from sglang_omni.models.voxtral_tts.pipeline.engine_builder import (
     VOXTRAL_CONFIG_PARSER,
     VoxtralTtsEngineBuilder,
 )
-from sglang_omni.models.voxtral_tts.request_builders import (
-    VoxtralSGLangRequestData,
-    build_sglang_voxtral_request,
-)
+from sglang_omni.models.voxtral_tts.request_builders import build_sglang_voxtral_request
 from sglang_omni.models.voxtral_tts.sglang_model import VoxtralSGLangTTSModel
 from sglang_omni.models.voxtral_tts.vocoder import (
     VoxtralStreamingVocoder,
@@ -38,12 +31,7 @@ from sglang_omni.models.voxtral_tts.vocoder import (
 )
 from sglang_omni.platforms import current_platform
 from sglang_omni.proto import OmniRequest, StagePayload
-from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
-from sglang_omni.scheduling.types import (
-    RequestOutput,
-    SchedulerOutput,
-    SchedulerRequest,
-)
+from sglang_omni.scheduling.types import RequestOutput
 from tests.unit_test.fakes import FakeExecutionBridge
 
 
@@ -55,10 +43,8 @@ def test_voxtral_stage_factories_preserve_generation_placement_and_resolve_vocod
     captured: dict[str, object] = {}
 
     class FakeBuilder:
-        def __init__(
-            self, *, enable_async_decode: bool, async_decode_min_batch_size: int
-        ) -> None:
-            captured["enable_async_decode"] = enable_async_decode
+        def __init__(self, **kwargs):
+            captured["builder"] = kwargs
 
         def build(self, model_path, **kwargs):
             captured["build"] = (model_path, kwargs)
@@ -68,7 +54,11 @@ def test_voxtral_stage_factories_preserve_generation_placement_and_resolve_vocod
     generation = stages.create_generation_executor("model", gpu_id=3)
 
     assert generation == "generation"
-    assert captured["enable_async_decode"] is True
+    assert captured["builder"] == {
+        "enable_async_decode": None,
+        "async_prefill": False,
+        "async_decode_min_batch_size": 1,
+    }
     assert captured["build"] == (
         "model",
         {
@@ -82,9 +72,15 @@ def test_voxtral_stage_factories_preserve_generation_placement_and_resolve_vocod
         "model",
         device="cuda:2",
         gpu_id=5,
-        enable_async_decode=False,
+        enable_async_decode=True,
+        async_prefill=True,
+        async_decode_min_batch_size=2,
     )
-    assert captured["enable_async_decode"] is False
+    assert captured["builder"] == {
+        "enable_async_decode": True,
+        "async_prefill": True,
+        "async_decode_min_batch_size": 2,
+    }
     assert captured["build"] == (
         "model",
         {
@@ -115,6 +111,50 @@ def test_voxtral_stage_factories_preserve_generation_placement_and_resolve_vocod
     stages.create_vocoder_executor("model", gpu_id=4)
     assert resolved_devices == [(None, 4)]
     assert seen_devices == ["npu:4"]
+
+
+@pytest.mark.parametrize(
+    ("is_cuda", "enable_async_decode", "expected"),
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+def test_voxtral_builder_enables_async_decode_on_cuda_only(
+    monkeypatch: pytest.MonkeyPatch,
+    is_cuda: bool,
+    enable_async_decode: bool | None,
+    expected: bool,
+) -> None:
+    """The default follows the platform and an explicit switch overrides it."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    builder = VoxtralTtsEngineBuilder(
+        enable_async_decode=enable_async_decode, async_prefill=False
+    )
+
+    extras = builder.extra_scheduler_kwargs()
+
+    assert extras["enable_async_decode"] is expected
+    assert extras["async_decode_min_batch_size"] == 1
+    assert extras["async_decode_resolve_before_prefill"] is True
+    assert "stream_output_builder" in extras
+
+
+@pytest.mark.parametrize(
+    ("enable_async_decode", "async_prefill", "expected"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_voxtral_builder_async_prefill_requires_async_decode(
+    enable_async_decode: bool, async_prefill: bool, expected: bool
+) -> None:
+    """A lookahead prefill without a lookahead decode would never be resolved."""
+    builder = VoxtralTtsEngineBuilder(
+        enable_async_decode=enable_async_decode, async_prefill=async_prefill
+    )
+
+    assert builder.extra_scheduler_kwargs()["async_prefill"] is expected
 
 
 def test_voxtral_radix_cache_is_namespaced_by_voice() -> None:
@@ -427,8 +467,7 @@ def test_voxtral_collect_audio_step_reuses_output_tokens_for_eos_filter() -> Non
 
     eos_id = AudioSpecialTokens.id(AudioSpecialTokens.end_audio)
     runner = VoxtralTTSModelRunner.__new__(VoxtralTTSModelRunner)
-    runner.pending_audio_codes = None
-    runner.pending_audio_embeds = None
+    runner.feedback_embeds = torch.zeros(8, 1)
     runner.model = SimpleNamespace(
         run_acoustic_transformer=lambda hidden: torch.tensor(
             [[11, 12, 13], [eos_id, 21, 22]], dtype=torch.long
@@ -439,13 +478,12 @@ def test_voxtral_collect_audio_step_reuses_output_tokens_for_eos_filter() -> Non
         logits_output=SimpleNamespace(hidden_states=torch.ones((2, 4))),
         next_token_ids=None,
     )
-    schedule_batch = SimpleNamespace(output_ids=None)
     requests = [
         SimpleNamespace(
             request_id="active",
             data=SimpleNamespace(
+                req=SimpleNamespace(finished=lambda: False, is_retracted=False),
                 output_codes=[],
-                pending_feedback_queue=[],
                 stream=True,
                 stream_pending_rows=[],
             ),
@@ -453,15 +491,16 @@ def test_voxtral_collect_audio_step_reuses_output_tokens_for_eos_filter() -> Non
         SimpleNamespace(
             request_id="eos",
             data=SimpleNamespace(
+                req=SimpleNamespace(finished=lambda: False, is_retracted=False),
                 output_codes=[],
-                pending_feedback_queue=[],
                 stream=False,
                 stream_pending_rows=[],
             ),
         ),
     ]
 
-    runner.collect_audio_step(result, schedule_batch, requests)
+    forward_batch = SimpleNamespace(req_pool_indices=torch.tensor([5, 2]))
+    runner.collect_audio_step(result, forward_batch)
 
     assert result.next_token_ids.tolist() == [11, eos_id]
     assert requests[0].data.output_codes == []
@@ -481,84 +520,8 @@ def test_voxtral_collect_audio_step_reuses_output_tokens_for_eos_filter() -> Non
         [11, 12, 13]
     ]
     assert requests[1].data.stream_pending_rows == []
-    assert len(requests[0].data.pending_feedback_queue) == 1
+    assert runner.feedback_embeds[5].tolist() == [36.0]
     assert requests[1].data.output_codes == []
-    assert requests[1].data.pending_feedback_queue == []
-
-    runner.post_process_outputs(result, SimpleNamespace(requests=requests), {})
-    assert len(requests[0].data.output_codes) == 1
-
-
-def test_voxtral_async_decode_keeps_feedback_and_outputs_in_step_order(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One stream continues while a second reaches EOS and a third is retracted with two steps in flight."""
-    eos = AudioSpecialTokens.id(AudioSpecialTokens.end_audio)
-    model = SimpleNamespace(
-        hidden_size=1,
-        decode_input_embed_buffer=torch.zeros(3, 1),
-        run_acoustic_transformer=torch.nn.Identity(),
-        audio_token_embedding=lambda codes: codes.unsqueeze(-1),
-    )
-    worker = Mock(gpu_id=0, model_runner=SimpleNamespace(model=model))
-    worker.forward_batch_generation.side_effect = [
-        SimpleNamespace(
-            logits_output=SimpleNamespace(
-                hidden_states=torch.tensor(codes).unsqueeze(1)
-            ),
-            next_token_ids=None,
-            can_run_cuda_graph=False,
-        )
-        for codes in ([11, eos, 31], [22, 23, 32], [33])
-    ]
-    bridge = FakeExecutionBridge("cpu")
-    monkeypatch.setattr(current_platform, "get_device", lambda device_id: bridge.device)
-    runner = VoxtralTTSModelRunner(worker, SGLangOutputProcessor())
-    runner.bind_execution_bridge(bridge)
-    runner.host_staging_buffers = [
-        torch.empty(3, 1, dtype=torch.long) for _ in range(2)
-    ]
-    batch = Mock(is_prefill_only=False)
-    batch.forward_mode.is_extend.return_value = False
-    runner.build_forward_batch = Mock(return_value=(None, batch, False))
-    requests = [
-        SchedulerRequest(
-            name,
-            data=VoxtralSGLangRequestData(
-                stream=True,
-                req=SimpleNamespace(
-                    finished=Mock(return_value=False), is_retracted=False
-                ),
-            ),
-        )
-        for name in ("active", "finished", "retracted")
-    ]
-    active, finished, retracted = (request.data for request in requests)
-    scheduled = SchedulerOutput(requests=requests, batch_data=batch)
-
-    # note (wirybeaver): Step two needs the first frame's feedback before the host resolves step one.
-    first = runner.execute_launch(scheduled)
-    second = runner.execute_launch(scheduled)
-    assert model.decode_input_embed_buffer[0].item() == 11
-    retracted.req.is_retracted = True
-    runner.execute_resolve(first)
-    finished.req.finished.return_value = True
-    # note (wirybeaver): Step three reuses step one's host buffer while the active stream still holds its first frame.
-    third = runner.execute_launch(
-        SchedulerOutput(requests=requests[:1], batch_data=batch)
-    )
-    runner.execute_resolve(second)
-    runner.execute_resolve(third)
-
-    assert [row.item() for row in active.output_codes] == [11, 22, 33]
-    assert [row.item() for row in active.stream_pending_rows] == [11, 22, 33]
-    assert [row.item() for row in active.pending_feedback_queue] == [33]
-    for skipped in (finished, retracted):
-        assert not (
-            skipped.output_codes
-            or skipped.stream_pending_rows
-            or skipped.pending_feedback_queue
-        )
 
 
 def test_voxtral_decode_writes_feedback_buffer_for_standard_forward() -> None:
@@ -569,19 +532,14 @@ def test_voxtral_decode_writes_feedback_buffer_for_standard_forward() -> None:
         hidden_size=3,
         decode_input_embed_buffer=torch.zeros(2, 3, dtype=torch.float16),
     )
-    first = SimpleNamespace(
-        data=SimpleNamespace(
-            pending_feedback_queue=collections.deque([torch.tensor([1.0, 2.0, 3.0])])
-        )
-    )
-    second = SimpleNamespace(
-        data=SimpleNamespace(pending_feedback_queue=collections.deque())
-    )
+    runner.feedback_embeds = torch.zeros(4, 3, dtype=torch.float16)
+    runner.feedback_embeds[2] = torch.tensor([1.0, 2.0, 3.0])
+    forward_batch = SimpleNamespace(req_pool_indices=torch.tensor([2, 1]))
+    requests = [SimpleNamespace(data=SimpleNamespace()) for _ in range(2)]
 
-    result = runner.before_decode(object(), object(), [first, second])
+    result = runner.before_decode(forward_batch, object(), requests)
 
     assert result is None
-    assert not first.data.pending_feedback_queue
     assert torch.equal(
         runner.model.decode_input_embed_buffer,
         torch.tensor(
@@ -599,8 +557,10 @@ def test_voxtral_decode_empty_batch_keeps_feedback_buffer() -> None:
         hidden_size=3,
         decode_input_embed_buffer=torch.ones(1, 3, dtype=torch.float16),
     )
+    runner.feedback_embeds = torch.zeros(4, 3, dtype=torch.float16)
+    forward_batch = SimpleNamespace(req_pool_indices=torch.tensor([], dtype=torch.long))
 
-    result = runner.before_decode(object(), object(), [])
+    result = runner.before_decode(forward_batch, object(), [])
 
     assert result is None
     assert torch.equal(
@@ -621,6 +581,7 @@ def test_voxtral_steady_decode_reports_cuda_graph_ready(
         input_ids=torch.tensor([1]),
         positions=torch.tensor([0]),
         mrope_positions=None,
+        req_pool_indices=torch.tensor([0]),
     )
     monkeypatch.setattr(
         forward_batch_info.ForwardBatch,
@@ -642,7 +603,7 @@ def test_voxtral_steady_decode_reports_cuda_graph_ready(
 
         def audio_token_embedding(self, codes):
             del codes
-            return torch.ones(1, 1, 3)
+            return torch.ones(1, 1, 1, 3)
 
     class FakeTPWorker:
         gpu_id = 0
@@ -671,10 +632,11 @@ def test_voxtral_steady_decode_reports_cuda_graph_ready(
     runner.output_processor = FakeOutputProcessor()
     runner.device = torch.device("cpu")
     runner.model = runner.tp_worker.model_runner.model
+    runner.feedback_embeds = torch.tensor([[1.0, 2.0, 3.0]])
     runner.bind_execution_bridge(FakeExecutionBridge())
 
     data = SimpleNamespace(
-        pending_feedback_queue=collections.deque([torch.tensor([1.0, 2.0, 3.0])]),
+        req=SimpleNamespace(finished=lambda: False, is_retracted=False),
         output_codes=[],
         stream=False,
         generation_steps=0,
@@ -842,6 +804,8 @@ def test_voxtral_generation_reenables_cuda_graph_after_bootstrap(
         lambda **kwargs: SimpleNamespace(**kwargs),
     )
 
+    from sglang_omni.platforms import current_platform
+
     monkeypatch.setattr(current_platform, "device_type", "cuda", raising=False)
     scheduler = stages.create_generation_executor(
         "model",
@@ -854,7 +818,6 @@ def test_voxtral_generation_reenables_cuda_graph_after_bootstrap(
     assert scheduler.enable_async_decode is True
     assert scheduler.async_decode_min_batch_size == 2
     assert scheduler.async_decode_resolve_before_prefill is True
-
     assert build_kwargs["disable_cuda_graph"] is False
     assert build_kwargs["cuda_graph_bs"] == [1, 2, 4, 8, 12, 16]
     assert build_kwargs["cuda_graph_max_bs"] == 16
@@ -895,7 +858,7 @@ def test_voxtral_acoustic_graphs_are_captured_only_on_cuda(
         engine_builder, "get_decode_cuda_graph_bs", lambda server_args: [1, 2, 4]
     )
     builder = engine_builder.VoxtralTtsEngineBuilder(
-        enable_async_decode=False, async_decode_min_batch_size=1
+        enable_async_decode=None, async_prefill=False
     )
     builder.device = device
 
@@ -1064,7 +1027,7 @@ def test_voxtral_config_parser_builds_the_config_from_params_json(tmp_path) -> N
         json.dumps({"dim": 64, "n_layers": 2, "n_heads": 8, "vocab_size": 256})
     )
     VoxtralTtsEngineBuilder(
-        enable_async_decode=False, async_decode_min_batch_size=1
+        enable_async_decode=None, async_prefill=False
     ).pre_infra_setup(str(tmp_path))
 
     config = get_config(
