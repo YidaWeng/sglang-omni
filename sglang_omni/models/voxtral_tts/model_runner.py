@@ -4,44 +4,71 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypedDict
 
 import torch
-from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.scheduler import GenerationBatchResult
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 from sglang_omni.model_runner.base import ModelRunner
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.models.voxtral_tts.acoustic_transformer import AudioSpecialTokens
-from sglang_omni.models.voxtral_tts.request_builders import VoxtralSGLangRequestData
-from sglang_omni.models.voxtral_tts.sglang_model import VoxtralSGLangTTSModel
-from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 from sglang_omni.scheduling.types import (
     RequestOutput,
     SchedulerOutput,
     SchedulerRequest,
 )
 
+if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.scheduler import GenerationBatchResult
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+    from sglang_omni.models.voxtral_tts.request_builders import VoxtralSGLangRequestData
+    from sglang_omni.models.voxtral_tts.sglang_model import VoxtralSGLangTTSModel
+    from sglang_omni.scheduling.sglang_backend.output_processor import (
+        SGLangOutputProcessor,
+    )
+else:
+    pass
+
 
 @dataclass(kw_only=True)
-class VoxtralDecodeStep:
-    """Device codes and pinned host rows owned by one unresolved decode step."""
+class VoxtralStepCodes:
+    """Codes of one decode step, owned by that step's result."""
 
-    audio_codes: torch.Tensor
-    host_audio_codes: torch.Tensor
+    codes: torch.Tensor
+    host_codes: torch.Tensor | None = None
+
+    @property
+    def semantic_ids(self) -> torch.Tensor:
+        return self.codes[:, 0]
+
+
+class VoxtralAsyncDecodeInfo(TypedDict):
+    enabled: bool
+    query_hit: int
+    query_miss: int
+
+
+class VoxtralTTSModelInfo(TypedDict):
+    async_decode: VoxtralAsyncDecodeInfo
 
 
 class VoxtralTTSModelRunner(ModelRunner):
     model: VoxtralSGLangTTSModel
-    pending_host_audio_codes: torch.Tensor | None = None
-    pending_skip_request_ids: frozenset[str] = frozenset()
 
     def __init__(
         self, tp_worker: ModelWorker, output_processor: SGLangOutputProcessor
     ) -> None:
         super().__init__(tp_worker, output_processor)
-        self.pending_audio_codes: torch.Tensor | None = None
-        self.pending_audio_embeds: torch.Tensor | None = None
+        # note (rongwen): req_pool_idx addresses a request's feedback row for its life.
+        decode_buffer = self.model.decode_input_embed_buffer
+        pool_row_count = tp_worker.model_runner.req_to_token_pool.req_to_token.shape[0]
+        self.feedback_embeds = torch.zeros(
+            pool_row_count,
+            self.model.hidden_size,
+            dtype=decode_buffer.dtype,
+            device=decode_buffer.device,
+        )
 
     def before_prefill(
         self,
@@ -63,30 +90,30 @@ class VoxtralTTSModelRunner(ModelRunner):
         is_lookahead: bool = False,
     ) -> None:
         del is_lookahead
-        del forward_batch, schedule_batch
-        self.write_decode_input_embed_buffer(requests)
+        del schedule_batch
+        self.write_decode_input_embed_buffer(forward_batch, len(requests))
 
-    def write_decode_input_embed_buffer(self, requests: list[SchedulerRequest]) -> None:
-        batch_size = len(requests)
+    def write_feedback(self, embeds: torch.Tensor, pool_rows: torch.Tensor) -> None:
+        self.feedback_embeds.index_copy_(
+            0, pool_rows, embeds.to(dtype=self.feedback_embeds.dtype)
+        )
+
+    def write_decode_input_embed_buffer(
+        self, forward_batch: ForwardBatch, batch_size: int
+    ) -> None:
         if batch_size == 0:
             return
         else:
             pass
-        buffer = self.model.decode_input_embed_buffer
-        rows: list[torch.Tensor] = []
-        for sched_req in requests:
-            queue = sched_req.data.pending_feedback_queue
-            if not queue:
-                rows.append(torch.zeros(self.model.hidden_size, device=buffer.device))
-                continue
-            else:
-                pass
-            rows.append(queue.popleft())
-        stacked = torch.stack(rows, dim=0).to(
-            device=buffer.device,
-            dtype=buffer.dtype,
+        # note (rongwen): a pool row is never read before its own prefill writes it. sglang caps
+        # the prefix match at input_len - 1, so even a full cache hit extends one token, and
+        # post_prefill collects on every prefill forward, re-prefill after retraction included.
+        torch.index_select(
+            self.feedback_embeds,
+            0,
+            forward_batch.req_pool_indices[:batch_size],
+            out=self.model.decode_input_embed_buffer[:batch_size],
         )
-        buffer[:batch_size].copy_(stacked)
 
     def post_prefill(
         self,
@@ -95,8 +122,7 @@ class VoxtralTTSModelRunner(ModelRunner):
         schedule_batch: ScheduleBatch | None,
         requests: list[SchedulerRequest],
     ) -> None:
-        del forward_batch
-        self.collect_audio_step(result, schedule_batch, requests)
+        self.collect_audio_step(result, forward_batch)
 
     def post_decode(
         self,
@@ -105,56 +131,66 @@ class VoxtralTTSModelRunner(ModelRunner):
         schedule_batch: ScheduleBatch | None,
         requests: list[SchedulerRequest],
     ) -> None:
-        del forward_batch
-        self.collect_audio_step(result, schedule_batch, requests)
+        self.collect_audio_step(result, forward_batch)
 
     def post_decode_launch(
         self,
         result: GenerationBatchResult,
         forward_batch: ForwardBatch | None,
         requests: list[SchedulerRequest],
-    ) -> VoxtralDecodeStep:
-        """Publish feedback before host collection so the next forward can launch."""
-        self.collect_audio_step(result, None, requests)
-        audio_codes = self.pending_audio_codes
-        audio_embeddings = self.pending_audio_embeds
-        assert audio_codes is not None and audio_embeddings is not None
-        self.pending_audio_codes = None
-        self.pending_audio_embeds = None
-        for row_index, request in enumerate(requests):
-            request.data.pending_feedback_queue.append(
-                audio_embeddings[row_index, 0].detach().clone()
-            )
-        host_audio_codes = self.next_host_staging(audio_codes.shape, audio_codes.dtype)
-        host_audio_codes = host_audio_codes[: len(requests)]
-        host_audio_codes.copy_(audio_codes, non_blocking=True)
-        return VoxtralDecodeStep(
-            audio_codes=audio_codes, host_audio_codes=host_audio_codes
-        )
+    ) -> VoxtralStepCodes | None:
+        """Collect on the GPU and stage the host copies resolve reads."""
+        if not requests:
+            return None
+        else:
+            pass
+        # note (rongwen): a lookahead prefill already collected in post_prefill on this result.
+        if forward_batch.forward_mode.is_extend():
+            pass
+        else:
+            self.collect_audio_step(result, forward_batch)
+        step_codes: VoxtralStepCodes = result.voxtral_codes
+        codes = step_codes.codes
+        self.stage_token_ids(result, step_codes.semantic_ids)
+        if any(sched_req.data.stream for sched_req in requests):
+            batch_size, codebook_count = codes.shape
+            step_codes.host_codes = self.next_host_staging(
+                (batch_size, codebook_count), torch.long
+            )[:batch_size].copy_(codes, non_blocking=True)
+        else:
+            pass
+        return step_codes
 
     def post_decode_resolve(
         self,
-        launch_buf: VoxtralDecodeStep,
+        launch_buf: VoxtralStepCodes | None,
         result: GenerationBatchResult,
         forward_batch: ForwardBatch | None,
-        schedule_batch: ScheduleBatch,
+        schedule_batch: ScheduleBatch | None,
         requests: list[SchedulerRequest],
     ) -> None:
-        self.pending_audio_codes = launch_buf.audio_codes
-        self.pending_audio_embeds = None
-        # note (wirybeaver): streaming rows must outlive the reused pinned host buffer.
-        self.pending_host_audio_codes = launch_buf.host_audio_codes.clone()
-        result.next_token_ids = self.pending_host_audio_codes[:, 0]
-        self.pending_skip_request_ids = frozenset(
-            request.request_id
-            for request in requests
-            if request.data.req.finished() or self.req_is_retracted(request.data.req)
-        )
-        for request in requests:
-            if request.request_id in self.pending_skip_request_ids:
-                request.data.pending_feedback_queue.clear()
-            else:
-                pass
+        """Restore the launched step's codes, which later launches overwrite on the shared buffers."""
+        del forward_batch, schedule_batch, requests
+        if launch_buf is None:
+            return
+        else:
+            pass
+        if launch_buf.host_codes is not None:
+            # note (rongwen): the launch after the next one rewrites this staging buffer.
+            launch_buf.host_codes = launch_buf.host_codes.clone()
+        else:
+            pass
+        result.voxtral_codes = launch_buf
+        result.next_token_ids = launch_buf.semantic_ids
+
+    def model_info(self) -> VoxtralTTSModelInfo:
+        return {
+            "async_decode": {
+                "enabled": self.async_enabled,
+                "query_hit": self.async_query_hit,
+                "query_miss": self.async_query_miss,
+            }
+        }
 
     def build_prefill_input_embeds(
         self,
@@ -166,9 +202,9 @@ class VoxtralTTSModelRunner(ModelRunner):
         offset = 0
         for sched_req in requests:
             data: VoxtralSGLangRequestData = sched_req.data
-            req = data.req
-            req_len = req.extend_len
-            prefix_len = req.prefix_len
+            request = data.req
+            req_len = request.extend_len
+            prefix_len = request.prefix_len
             full_ids = data.input_ids
             current_ids = full_ids[prefix_len : prefix_len + req_len]
             audio_positions = (current_ids == int(data.audio_token_id)).nonzero(
@@ -202,23 +238,18 @@ class VoxtralTTSModelRunner(ModelRunner):
     def collect_audio_step(
         self,
         result: GenerationBatchResult,
-        schedule_batch: ScheduleBatch | None,
-        requests: list[SchedulerRequest],
+        forward_batch: ForwardBatch,
     ) -> None:
-        del requests
         hidden = result.logits_output.hidden_states
         if hidden.ndim == 3:
             hidden = hidden[:, -1, :]
         else:
             pass
         codes = self.model.run_acoustic_transformer(hidden)
-        semantic_ids = codes[:, 0].to(dtype=torch.long)
-        result.next_token_ids = semantic_ids
-
-        self.pending_audio_codes = codes
-        self.pending_audio_embeds = self.model.audio_token_embedding(
-            codes.unsqueeze(2)
-        ).sum(dim=1)
+        result.next_token_ids = codes[:, 0]
+        result.voxtral_codes = VoxtralStepCodes(codes=codes.clone())
+        embeds = self.model.audio_token_embedding(codes.unsqueeze(2)).sum(dim=1)[:, 0]
+        self.write_feedback(embeds, forward_batch.req_pool_indices[: codes.shape[0]])
 
     def post_process_outputs(
         self,
@@ -226,33 +257,34 @@ class VoxtralTTSModelRunner(ModelRunner):
         scheduler_output: SchedulerOutput,
         outputs: dict[str, RequestOutput],
     ) -> None:
-        del result
-        codes = self.pending_audio_codes
-        embeds = self.pending_audio_embeds
-        host_codes = self.pending_host_audio_codes
-        skip_request_ids = self.pending_skip_request_ids
-        self.pending_audio_codes = None
-        self.pending_audio_embeds = None
-        self.pending_host_audio_codes = None
-        self.pending_skip_request_ids = frozenset()
-        if codes is None:
+        # note (rongwen): an empty launch returns before collecting, so its result
+        # carries no codes; a result can also reach finalize without a collect.
+        step_codes = getattr(result, "voxtral_codes", None)
+        if step_codes is None:
             return
         else:
             pass
-
-        eos_id = AudioSpecialTokens.id(AudioSpecialTokens.end_audio)
+        result.voxtral_codes = None
+        codes = step_codes.codes
+        host_codes = step_codes.host_codes
         if host_codes is None and any(
-            request.data.stream for request in scheduler_output.requests
+            sched_req.data.stream for sched_req in scheduler_output.requests
         ):
             host_codes = codes.to("cpu")
         else:
             pass
+        eos_id = AudioSpecialTokens.id(AudioSpecialTokens.end_audio)
         for row_idx, sched_req in enumerate(scheduler_output.requests):
             req_output = outputs[sched_req.request_id]
+            request = sched_req.data.req
+            # note (rongwen): finished() and retracted mean finished before this step, so this is
+            # a lookahead overrun row (the rows finalize's skip_rids drops). A row that reaches
+            # max_new_tokens on this step is marked finished only after finalize, so it keeps its frame.
             if (
-                sched_req.request_id in skip_request_ids
-                or req_output.data is None
+                req_output.data is None
                 or int(req_output.data) == eos_id
+                or request.finished()
+                or self.req_is_retracted(request)
             ):
                 continue
             else:
@@ -260,11 +292,5 @@ class VoxtralTTSModelRunner(ModelRunner):
             sched_req.data.output_codes.append(codes[row_idx].detach().clone())
             if host_codes is not None and sched_req.data.stream:
                 sched_req.data.stream_pending_rows.append(host_codes[row_idx])
-            else:
-                pass
-            if embeds is not None:
-                sched_req.data.pending_feedback_queue.append(
-                    embeds[row_idx, 0].detach().clone()
-                )
             else:
                 pass
